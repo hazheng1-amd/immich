@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Hashable
 from dataclasses import dataclass
@@ -130,6 +131,11 @@ class InferenceModel[O: Options](ABC):
         self.cache_dir.mkdir(parents=True, exist_ok=True)
 
     def _make_session(self) -> ModelSession:
+        if os.getenv("IMMICH_ML_BACKEND") in {"gpu", "npu"}:
+            from ..hybrid import create_hybrid_session
+
+            if (session := create_hybrid_session(self)) is not None:
+                return session
         match self.model_format:
             case ModelFormat.ARMNN:
                 return AnnSession(self.model_path)
