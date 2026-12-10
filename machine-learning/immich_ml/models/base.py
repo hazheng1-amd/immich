@@ -132,7 +132,7 @@ class InferenceModel[O: Options](ABC):
 
     def _make_session(self) -> ModelSession:
         if os.getenv("IMMICH_ML_BACKEND") in {"gpu", "npu"}:
-            from ..hybrid import create_hybrid_session
+            from ..custom_backend import create_hybrid_session
 
             if (session := create_hybrid_session(self)) is not None:
                 return session
