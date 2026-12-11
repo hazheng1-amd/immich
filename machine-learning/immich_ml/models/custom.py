@@ -1,3 +1,5 @@
+import json
+from math import prod
 from typing import Any, NamedTuple
 
 import httpx
@@ -40,26 +42,47 @@ def normalize_face_embeddings(value: NDArray[np.float32]) -> NDArray[np.float32]
 FACE_EMBEDDINGS_PATH = "/internal/face-embeddings"
 CROP_SHAPE = (ALIGNED_SIZE, ALIGNED_SIZE, 3)
 EMBEDDING_SIZE = 512
-FLOAT32_BYTES = np.dtype(np.float32).itemsize
-CROP_BYTES = 3 * ALIGNED_SIZE**2
+NCHW_SPATIAL_AXES = (2, 3)
 RULES = {
-    ("ViT-SO400M-16-SigLIP2-256__webli", "clip", "visual"): Rule(GPU, "fp16"),
+    ("ViT-SO400M-16-SigLIP2-256__webli", "clip", "visual"): Rule(
+        GPU, "fp16", model_io=ModelIO(spatial_axes=NCHW_SPATIAL_AXES)
+    ),
     ("ViT-SO400M-16-SigLIP2-256__webli", "clip", "textual"): Rule(GPU, "fp16"),
     ("buffalo_l", "facial-recognition", "detection"): Rule(
-        NPU, "bf16", model_io=ModelIO((1, 3, FACE_DETECTION_SIZE, FACE_DETECTION_SIZE))
+        NPU,
+        "bf16",
+        model_io=ModelIO((1, 3, FACE_DETECTION_SIZE, FACE_DETECTION_SIZE), spatial_axes=NCHW_SPATIAL_AXES),
+        provider_options={
+            "config_file": json.dumps(
+                {
+                    "passes": [
+                        {"name": "init", "plugin": "vaip-pass_init"},
+                        {
+                            "name": "vaiml_partition",
+                            "plugin": "vaip-pass_vaiml_partition",
+                            "vaiml_config": {"optimize_level": 2, "preferred_data_storage": "auto"},
+                        },
+                    ],
+                    "target": "VAIML",
+                    "targets": [{"name": "VAIML", "pass": ["init", "vaiml_partition"]}],
+                }
+            )
+        },
     ),
     ("buffalo_l", "facial-recognition", "recognition"): Rule(
         GPU,
         "fp16",
         model_io=ModelIO(
-            (1, 3, ALIGNED_SIZE, ALIGNED_SIZE), pin_output_batch=True, prepare_output=normalize_face_embeddings
+            (1, 3, ALIGNED_SIZE, ALIGNED_SIZE), prepare_output=normalize_face_embeddings, spatial_axes=NCHW_SPATIAL_AXES
         ),
     ),
     ("PP-OCRv5_mobile", "ocr", "detection"): Rule(
-        GPU, "fp16", model_io=ModelIO((1, 3, 544, 960), prepare_input=normalize_ocr_input)
+        GPU,
+        "fp16",
+        model_io=ModelIO((1, 3, 544, 960), prepare_input=normalize_ocr_input, spatial_axes=NCHW_SPATIAL_AXES),
     ),
     ("PP-OCRv5_mobile", "ocr", "recognition"): Rule(
-        GPU, "fp16", model_io=ModelIO((1, 3, 48, 320), pin_output_batch=True)
+        GPU, "fp16", model_io=ModelIO((1, 3, 48, 320), spatial_axes=NCHW_SPATIAL_AXES)
     ),
 }
 
@@ -147,7 +170,7 @@ class RemoteFaceSession:
             response.raise_for_status()
         except httpx.HTTPError as error:
             raise HTTPException(502, f"The {self.backend.upper()} face embedding backend failed") from error
-        if len(response.content) != len(crops) * EMBEDDING_SIZE * FLOAT32_BYTES:
+        if len(response.content) != len(crops) * EMBEDDING_SIZE * np.dtype(np.float32).itemsize:
             raise HTTPException(502, f"The {self.backend.upper()} face embedding backend returned an invalid result")
         return np.frombuffer(response.content, dtype=np.float32).reshape(len(crops), EMBEDDING_SIZE)
 
@@ -189,7 +212,7 @@ async def face_embeddings(request: Request) -> Response:
         raise HTTPException(404, "Not Found")
 
     body = await request.body()
-    if not body or len(body) % CROP_BYTES:
+    if not body or len(body) % prod(CROP_SHAPE):
         raise HTTPException(422, "Expected aligned uint8 face crops")
     crops = np.frombuffer(body, dtype=np.uint8).reshape(-1, *CROP_SHAPE)
     model = await main.load(main.model_cache.get(entry, ttl=settings.model_ttl))

@@ -26,12 +26,20 @@ from .schemas import ModelFormat, ModelInput, ModelSession, ModelTensor, Session
 from .sessions.ort import GraphSpec
 
 
+class QuantizedInput(NamedTuple):
+    name: str
+    scale_key: str
+    zero_point_key: str
+
+
 class ModelIO(NamedTuple):
-    shape: tuple[int, ...] | None = None
-    pin_output_batch: bool = False
+    shape: tuple[int | None, ...] | None = None
     prepare_input: Callable[[ModelTensor], NDArray[Any]] | None = None
     prepare_output: Callable[[NDArray[np.float32]], NDArray[np.float32]] | None = None
-    warmup_width: int = 320
+    batches: tuple[int, ...] | None = None
+    spatial_axes: tuple[int, int] | None = None
+    normalizes_input: bool = False
+    quantized_input: QuantizedInput | None = None
 
 
 class Rule(NamedTuple):
@@ -39,6 +47,7 @@ class Rule(NamedTuple):
     precision: str
     custom_model_path: str | Path | None = None
     model_io: ModelIO = ModelIO()
+    provider_options: dict[str, str] | None = None
 
     @property
     def backend(self) -> str:
@@ -102,21 +111,7 @@ def route_port(entries: list[InferenceEntry[Any]]) -> int:
     return backend_port(next(iter(backends), "gpu"))
 
 
-VAIML = {
-    "passes": [
-        {"name": "init", "plugin": "vaip-pass_init"},
-        {
-            "name": "vaiml_partition",
-            "plugin": "vaip-pass_vaiml_partition",
-            "vaiml_config": {"optimize_level": 2, "preferred_data_storage": "auto"},
-        },
-    ],
-    "target": "VAIML",
-    "targets": [{"name": "VAIML", "pass": ["init", "vaiml_partition"]}],
-}
-
-
-def _gpu_model(model_path: Path, rule: Rule, cache: Path) -> tuple[Path, dict[str, str]]:
+def _gpu_model(model_path: Path, rule: Rule, model_dir: Path) -> tuple[Path, dict[str, str]]:
     precision = rule.precision
     match precision:
         case "fp32" | "fp16" | "bf16":
@@ -126,8 +121,13 @@ def _gpu_model(model_path: Path, rule: Rule, cache: Path) -> tuple[Path, dict[st
         case _:
             raise ValueError(f"Unsupported GPU precision: {precision}")
 
+    cache = model_dir / "cache" / precision
     cache.mkdir(parents=True, exist_ok=True)
-    options = {"device_id": str(settings.device_id), "migraphx_model_cache_dir": str(cache)}
+    options = {
+        **(rule.provider_options or {}),
+        "device_id": str(settings.device_id),
+        "migraphx_model_cache_dir": str(cache),
+    }
     for mode, flag in GPU_PRECISION_FLAGS.items():
         enabled = "1" if mode == precision else "0"
         override = os.getenv(f"ORT_{flag.upper()}")
@@ -155,40 +155,65 @@ def _gpu_model(model_path: Path, rule: Rule, cache: Path) -> tuple[Path, dict[st
     return model_path, options
 
 
-def _npu_model(model_path: Path, rule: Rule, cache: Path) -> tuple[Path, dict[str, str]]:
+def _npu_model(model_path: Path, rule: Rule, model_dir: Path) -> tuple[Path, dict[str, str]]:
     precision = rule.precision
-    options = {"cache_dir": str(cache), "cache_key": "model", "enable_cache_file_io_in_mem": "0"}
 
     match precision:
         case "bf16":
-            cache.mkdir(parents=True, exist_ok=True)
-            config = cache / "vaiml.json"
-            with TemporaryDirectory(dir=cache) as directory:
-                temporary = Path(directory) / config.name
-                temporary.write_text(json.dumps(VAIML))
-                temporary.replace(config)
-            return model_path, options | {"config_file": str(config)}
+            prepared = model_path
         case _ if precision in NPU_QUANTIZED_PRECISIONS:
-            if rule.custom_model_path is not None:
-                prepared = model_path.parent / rule.custom_model_path
-            else:
-                prepared = cache / "model.onnx"
-                legacy = cache.parent / "model.onnx"
-                if precision == "u16s8" and not prepared.is_file() and legacy.is_file():
-                    prepared = legacy
+            if rule.custom_model_path is None:
+                raise ValueError(f"NPU {precision.upper()} requires a quantized ONNX path in the model rule")
+            prepared = model_path.parent / rule.custom_model_path
             if not prepared.is_file():
                 raise ValueError(f"NPU {precision.upper()} requires a quantized ONNX model at {prepared}")
-            cache.mkdir(parents=True, exist_ok=True)
-            return prepared, options | {"target": "X2"}
         case _:
             raise ValueError(f"Unsupported NPU precision: {precision}")
+
+    cache_dir = model_dir / "cache" / precision
+    cache_key = "model"
+    options = dict(rule.provider_options or {})
+    config_json = None
+    if (config_file := options.get("config_file")) is not None:
+        inline_config = config_file.lstrip().startswith("{")
+        try:
+            config_text = config_file if inline_config else Path(config_file).read_text(encoding="utf-8")
+            config_data = json.loads(config_text)
+        except (OSError, ValueError) as error:
+            raise ValueError(f"Cannot read Vitis AI configuration at {config_file}") from error
+        if not isinstance(config_data, dict):
+            raise ValueError(f"Vitis AI config must be a JSON object: {config_file}")
+        if inline_config:
+            config_json = config_file
+        for step in config_data.get("passes", []):
+            if step.get("plugin") != "vaip-pass_vaiml_partition":
+                continue
+            layout = step.get("vaiml_config", {}).get("preferred_data_storage", "auto")
+            if not isinstance(layout, str) or layout in ("", ".", "..") or Path(layout).name != layout:
+                raise ValueError(f"Invalid VAIML preferred_data_storage in {config_file}: {layout!r}")
+            if layout != "auto":
+                cache_dir /= layout
+                cache_key = sha256(os.fsencode(cache_dir.resolve())).hexdigest()
+            config_json = json.dumps(config_data)
+            break
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    options.update(enable_cache_file_io_in_mem="0", cache_dir=str(cache_dir), cache_key=cache_key)
+    if config_json is not None:
+        config = cache_dir / "vaiml.json"
+        with TemporaryDirectory(dir=cache_dir) as directory:
+            temporary = Path(directory) / config.name
+            temporary.write_text(config_json, encoding="utf-8")
+            temporary.replace(config)
+        options["config_file"] = str(config)
+    return prepared, options
 
 
 def _cpu_model(model_path: Path, rule: Rule, threads: int) -> tuple[Path, dict[str, Any]]:
     if rule.precision != "fp32":
         raise ValueError(f"Unsupported CPU precision: {rule.precision}")
     graph = GraphSpec(model_path, {}, (), [CPU], [], threads=threads)
-    return model_path, graph.provider_options[0]
+    return model_path, graph.provider_options[0] | (rule.provider_options or {})
 
 
 def _prepare_model(model: InferenceModel[Any], rule: Rule) -> tuple[Path, dict[str, Any]]:
@@ -199,52 +224,35 @@ def _prepare_model(model: InferenceModel[Any], rule: Rule) -> tuple[Path, dict[s
         raise RuntimeError(f"Required provider is unavailable: {provider}")
 
     path = model.model_path
-    cache = model.model_dir / "hybrid" / precision
     if provider == GPU:
-        return _gpu_model(path, rule, cache)
+        return _gpu_model(path, rule, model.model_dir)
     if provider == NPU:
-        return _npu_model(path, rule, cache)
+        return _npu_model(path, rule, model.model_dir)
     if provider == CPU:
         return _cpu_model(path, rule, model.threads)
     raise ValueError(f"Unsupported hybrid provider: {provider}")
 
 
-def _static_model(source: Path, shape: tuple[int, ...], pin_output_batch: bool = False) -> Path:
-    model = onnx.load(source, load_external_data=False)
+def _shape_overrides(model_path: Path, shape: tuple[int | None, ...]) -> tuple[tuple[str, int], ...]:
+    model = onnx.load(model_path, load_external_data=False)
     model_input = model.graph.input[0]
     dimensions = model_input.type.tensor_type.shape.dim
-    input_shape = tuple(dimension.dim_value if dimension.HasField("dim_value") else None for dimension in dimensions)
-    if len(input_shape) != len(shape) or any(
-        actual is not None and actual != expected for actual, expected in zip(input_shape, shape, strict=True)
-    ):
-        raise ValueError(f"Model {source} input '{model_input.name}' has shape {input_shape}, expected {shape}")
-
-    output_batch = model.graph.output[0].type.tensor_type.shape.dim[0] if pin_output_batch else None
-    if None not in input_shape and (output_batch is None or output_batch.dim_value == 1):
-        return source
-
+    if len(dimensions) != len(shape):
+        raise ValueError(
+            f"Model {model_path} input '{model_input.name}' has rank {len(dimensions)}, expected {len(shape)}"
+        )
+    overrides: dict[str, int] = {}
     for dimension, size in zip(dimensions, shape, strict=True):
-        if not dimension.HasField("dim_value"):
-            dimension.dim_value = size
-    if output_batch is not None:
-        output_batch.dim_value = 1
-
-    onnx.load_external_data_for_model(model, str(source.parent))
-    data = model.SerializeToString()
-    cache_key = sha256(os.fsencode(source.resolve()))
-    cache_key.update(repr((shape, pin_output_batch)).encode())
-    cache_key.update(data)
-    dimensions_key = "x".join(map(str, shape))
-    target = source.parent / "hybrid" / f"static-{dimensions_key}-{cache_key.hexdigest()}.onnx"
-    if target.is_file():
-        return target
-
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=target.parent) as directory:
-        temporary = Path(directory) / target.name
-        temporary.write_bytes(data)
-        temporary.replace(target)
-    return target
+        if size is None:
+            continue
+        if dimension.HasField("dim_value") and dimension.dim_value != size:
+            raise ValueError(
+                f"Model {model_path} input '{model_input.name}' has a fixed dimension of {dimension.dim_value}, "
+                f"expected {size}"
+            )
+        if dimension.dim_param and overrides.setdefault(dimension.dim_param, size) != size:
+            raise ValueError(f"Conflicting sizes for dimension '{dimension.dim_param}' in {model_path}")
+    return tuple(overrides.items())
 
 
 class HybridSession:
@@ -252,10 +260,17 @@ class HybridSession:
         self.model_io = rule.model_io
         provider, precision = rule.provider, rule.precision
         self.model_path, options = _prepare_model(model, rule)
-        if self.model_io.shape is not None:
-            self.model_path = _static_model(self.model_path, self.model_io.shape, self.model_io.pin_output_batch)
+        shape = self.model_io.shape
+        overrides = _shape_overrides(self.model_path, shape) if shape is not None else ()
+        if overrides and provider == NPU:
+            cache_identity = (str(Path(options["cache_dir"]).resolve()), options["cache_key"], overrides)
+            options["cache_key"] = sha256(repr(cache_identity).encode()).hexdigest()
+        elif overrides and provider == GPU:
+            cache = Path(options["migraphx_model_cache_dir"]) / sha256(repr(overrides).encode()).hexdigest()
+            cache.mkdir(parents=True, exist_ok=True)
+            options["migraphx_model_cache_dir"] = str(cache)
         self.provider = provider
-        graph = GraphSpec(self.model_path, {}, (), [provider], [], threads=model.threads)
+        graph = GraphSpec(self.model_path, {}, overrides, [provider], [], threads=model.threads)
         session_options = graph.sess_options()
         session_options.add_session_config_entry("session.intra_op.allow_spinning", "0")
         session_options.add_session_config_entry("session.inter_op.allow_spinning", "0")
@@ -274,36 +289,76 @@ class HybridSession:
         self.lock = nullcontext() if provider == CPU else Lock()
         self.inputs = self.session.get_inputs()
         self.metadata: dict[str, str] = self.session.get_modelmeta().custom_metadata_map
+        first = self.inputs[0]
+        self.normalizes_input = self.model_io.normalizes_input
+        if self.normalizes_input and first.type != "tensor(uint8)":
+            raise ValueError(f"Model {self.model_path} must accept uint8 pixels to normalize its input")
         if provider == GPU and precision == "fp16":
-            has_quantization_metadata = not {"geak.input_quant_scale", "geak.input_quant_zero_point"}.isdisjoint(
-                self.metadata
-            )
             for node in self.inputs:
-                if node.type in QUANTIZED_INPUT_DTYPES and (node.type != "tensor(uint8)" or has_quantization_metadata):
+                if node.type in QUANTIZED_INPUT_DTYPES and not (node is first and self.normalizes_input):
                     raise ValueError(
                         f"GPU FP16 cannot use quantized input '{node.name}' ({node.type}) in {self.model_path}. "
                         "Use the original ONNX model with a floating-point image input."
                     )
-        first = self.inputs[0]
-        self.input_quantization: tuple[float, int, int, int] | None = None
-        if provider == NPU and precision in NPU_QUANTIZED_PRECISIONS and first.type in QUANTIZED_INPUT_DTYPES:
-            limits = np.iinfo(QUANTIZED_INPUT_DTYPES[first.type])
+        quantized_input = self.model_io.quantized_input
+        self.input_quantization: tuple[str, float, int, int, int] | None = None
+        if quantized_input is not None:
+            node = next((node for node in self.inputs if node.name == quantized_input.name), None)
+            if node is None or node.type not in QUANTIZED_INPUT_DTYPES or (node is first and self.normalizes_input):
+                raise ValueError(f"Model {self.model_path} has no quantized input named '{quantized_input.name}'")
+            limits = np.iinfo(QUANTIZED_INPUT_DTYPES[node.type])
             try:
-                scale = float(self.metadata["geak.input_quant_scale"])
-                zero_point = int(self.metadata["geak.input_quant_zero_point"])
+                scale = float(self.metadata[quantized_input.scale_key])
+                zero_point = int(self.metadata[quantized_input.zero_point_key])
             except (KeyError, ValueError) as error:
-                raise ValueError(f"{self.model_path} needs input quantization scale and zero point") from error
+                raise ValueError(f"{self.model_path} needs quantization metadata for '{node.name}'") from error
             if not np.isfinite(scale) or scale <= 0 or not limits.min <= zero_point <= limits.max:
                 raise ValueError(f"{self.model_path} has invalid input quantization parameters")
-            self.input_quantization = scale, zero_point, limits.min, limits.max
-        self.normalizes_input = first.type == "tensor(uint8)" and self.input_quantization is None
-        height = first.shape[2] if len(first.shape) == 4 and isinstance(first.shape[2], int) else None
-        width = first.shape[3] if len(first.shape) == 4 and isinstance(first.shape[3], int) else None
-        self.shapes, self.batches = (Shape(1, height=height, width=width),), (1,)
+            self.input_quantization = node.name, scale, zero_point, limits.min, limits.max
+        if (
+            provider == NPU
+            and precision in NPU_QUANTIZED_PRECISIONS
+            and first.type in QUANTIZED_INPUT_DTYPES
+            and not self.normalizes_input
+            and (quantized_input is None or quantized_input.name != first.name)
+        ):
+            raise ValueError(f"NPU quantized input '{first.name}' in {self.model_path} requires a rule")
+
+        self.input_shape = tuple(first.shape)
+        if shape is not None:
+            self.input_shape = tuple(
+                actual if configured is None else configured
+                for configured, actual in zip(shape, first.shape, strict=True)
+            )
+        batches = self.model_io.batches
+        batch = first.shape[0] if first.shape else None
+        self.batches: tuple[int, ...]
+        if isinstance(batch, int):
+            if batches is not None and set(batches) != {batch}:
+                raise ValueError(f"Model {self.model_path} has batch size {batch}, rule declares {batches}")
+            self.batches = (batch,)
+        else:
+            self.batches = (1,) if batches is None else tuple(sorted(set(batches), reverse=True))
+        if not self.batches or self.batches[-1] < 1:
+            raise ValueError(f"Model {self.model_path} requires at least one positive batch size")
+
+        height = width = None
+        if self.model_io.spatial_axes is not None:
+            height_axis, width_axis = self.model_io.spatial_axes
+            if height_axis == width_axis or any(
+                axis <= 0 or axis >= len(self.input_shape) for axis in self.model_io.spatial_axes
+            ):
+                raise ValueError(f"Invalid spatial axes {self.model_io.spatial_axes} for model {self.model_path}")
+            height = self.input_shape[height_axis]
+            width = self.input_shape[width_axis]
+        self.shapes = tuple(
+            Shape(batch, height if isinstance(height, int) else None, width if isinstance(width, int) else None)
+            for batch in self.batches
+        )
 
     def for_shape(self, shape: Shape) -> "HybridSession":
-        if shape.batch != 1:
-            raise ValueError("The selected model exports require batch=1")
+        if shape.batch not in self.batches:
+            raise ValueError(f"Batch size {shape.batch} is unsupported. Model accepts {self.batches}")
         return self
 
     def get_inputs(self) -> list[SessionNode]:
@@ -332,8 +387,8 @@ class HybridSession:
             if prepare_input is not None and not self.normalizes_input:
                 value = prepare_input(value)
             dtype = dtypes[node.type]
-            if node.name == self.inputs[0].name and self.input_quantization is not None:
-                scale, zero_point, minimum, maximum = self.input_quantization
+            if self.input_quantization is not None and node.name == self.input_quantization[0]:
+                _, scale, zero_point, minimum, maximum = self.input_quantization
                 value = np.clip(np.rint(value / scale) + zero_point, minimum, maximum)
             feed[node.name] = np.ascontiguousarray(value, dtype=dtype)
         with self.lock:
@@ -347,19 +402,16 @@ class HybridSession:
         return result
 
     def warm(self) -> None:
-        self.run(
-            None,
-            {
-                node.name: np.zeros(
-                    [
-                        dim if isinstance(dim, int) and dim > 0 else self.model_io.warmup_width if index == 3 else 1
-                        for index, dim in enumerate(node.shape)
-                    ],
-                    dtype=np.float32,
-                )
-                for node in self.inputs
-            },
-        )
+        batch = self.batches[-1]
+        feed = {}
+        for position, node in enumerate(self.inputs):
+            shape = self.input_shape if position == 0 else node.shape
+            dimensions = [
+                dim if isinstance(dim, int) and dim > 0 else (batch if index == 0 else 1)
+                for index, dim in enumerate(shape)
+            ]
+            feed[node.name] = np.zeros(dimensions, dtype=np.float32)
+        self.run(None, feed)
 
 
 def backend_entries(request: Request, entries: str = Form()) -> list[InferenceEntry[Any]]:
